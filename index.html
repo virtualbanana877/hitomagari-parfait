@@ -1713,15 +1713,39 @@
   }
 
   /* ---------- audio ---------- */
-  var audioCtx = null, muted = false;
+  var audioCtx = null, muted = false, ctxUnlocked = false;
+  /* Mobile browsers only let audio start inside a user gesture, and a
+     context created (or left suspended/interrupted) outside one stays
+     silent. ensureAudio is therefore called synchronously from every
+     gesture handler: it creates the context there, plays a one-sample
+     silent buffer to unlock it (the iOS ritual), and resumes it
+     whenever it is not running. */
   function ensureAudio() {
     if (!audioCtx) {
       try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { /* no audio */ }
     }
-    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    if (!audioCtx) return null;
+    if (!ctxUnlocked) {
+      try {
+        var buf = audioCtx.createBuffer(1, 1, 22050);
+        var src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtx.destination);
+        src.start(0);
+        ctxUnlocked = true;
+      } catch (e) { /* unlock is best-effort */ }
+    }
+    if (audioCtx.state !== 'running') {
+      var p = null;
+      try { p = audioCtx.resume(); } catch (e) { /* stay silent */ }
+      if (p && p.catch) p.catch(function () { /* retried on next gesture */ });
+    }
+    return audioCtx;
   }
   function tone(freq, dur, type, vol, slideTo, delay) {
-    if (!audioCtx || muted) return;
+    if (muted) return;
+    ensureAudio(); // synth SFX also revive a suspended context first
+    if (!audioCtx) return;
     var t0 = audioCtx.currentTime + (delay || 0);
     var osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
     osc.type = type || 'sine'; osc.frequency.setValueAtTime(freq, t0);
@@ -1743,14 +1767,43 @@
   }
 
   /* Supplied recordings, in the order the user handed them over:
-     master voice, glass clink, cream pour, fanfare, BGM. The small
-     files preload; the BGM only fetches metadata up front and streams
-     once play starts, so it never holds up the first frame. */
+     master voice, glass clink, cream pour, fanfare, BGM. All five
+     preload fully (preload=auto + load()) so the first play() inside
+     a tap is not held up by a fetch on mobile; canplaythrough then
+     retries a wanted BGM/greeting that was still loading. */
+  var playStarted = false;   // a gesture has asked for play audio
+  var bgmWanted = false;     // BGM should be sounding whenever unmuted
+  var masterDone = false;    // greeting actually started (once per load)
+  var masterSkipped = false; // muted at first start: greeting skipped
+  var masterStarting = false, bgmStarting = false;
   function suppliedAudio(src, vol, loop) {
-    var a = new Audio(src);
-    a.preload = loop ? 'metadata' : 'auto';
+    var a = new Audio();
+    a.preload = 'auto';
+    a.src = src;
     a.volume = vol;
     a.loop = !!loop;
+    a.setAttribute('playsinline', '');
+    a.addEventListener('canplaythrough', function () {
+      a._ready = true;
+      if (!muted && playStarted) {
+        if (a === bgm) tryBgm();
+        else if (a === masterVoice) tryMaster();
+      }
+    });
+    a.addEventListener('playing', function () {
+      if (!a.muted) {
+        a._unlocked = true;
+        if (a === masterVoice) masterDone = true;
+      }
+    });
+    a.addEventListener('error', function () {
+      // one reload attempt for a dropped mobile fetch, never mid-play
+      if (!a._loadRetried && a.paused) {
+        a._loadRetried = true;
+        setTimeout(function () { if (a.paused) { try { a.load(); } catch (e) { /* ignore */ } } }, 1500);
+      }
+    });
+    try { a.load(); } catch (e) { /* preload is best-effort */ }
     return a;
   }
   var BGM_VOL = 0.3;
@@ -1759,26 +1812,98 @@
   var creamPour = suppliedAudio('sounds/cream.mp3', 0.9);
   var fanfare = suppliedAudio('sounds/fanfare.mp3', 0.85);
   var bgm = suppliedAudio('sounds/bgm.mp3', BGM_VOL, true);
-  window.__parfaitAudio = { master: masterVoice, glass: glassClink, cream: creamPour, fanfare: fanfare, bgm: bgm };
+  window.__parfaitAudio = {
+    master: masterVoice, glass: glassClink, cream: creamPour, fanfare: fanfare, bgm: bgm,
+    getContext: function () { return audioCtx; },
+    isMuted: function () { return muted; }
+  };
 
+  /* Play one supplied element, reporting success/failure so callers
+     can retry on the next gesture instead of giving up for good
+     (a rejected play() on mobile used to silence the whole session).
+     A token guards against a stale silent-unlock pausing real play. */
+  function playElement(a, keepPosition, onOk, onFail) {
+    a._playToken = (a._playToken || 0) + 1;
+    a.muted = false;
+    if (!keepPosition) { try { a.currentTime = 0; } catch (e) { /* not seekable yet */ } }
+    var p = null;
+    try { p = a.play(); } catch (e) { if (onFail) onFail(); return; }
+    if (p && p.then) {
+      p.then(function () { a._unlocked = true; if (onOk) onOk(); },
+             function () { if (onFail) onFail(); });
+    } else if (onOk) {
+      onOk(); // older Safari: play() returns no promise
+    }
+  }
   function playSupplied(a) {
     if (muted) return;
-    try { a.currentTime = 0; } catch (e) { /* not seekable yet */ }
-    var p = a.play();
-    if (p && p.catch) p.catch(function () { /* autoplay policy / load hiccup: stay silent */ });
+    ensureAudio();
+    playElement(a, false, null, null);
   }
-  /* First interaction that starts play (aim start or auto-throw):
-     the master greets once per page load and the BGM starts, then
-     keeps looping across retries. If muted at that moment nothing
-     starts and the greeting is skipped for good; turning sound back
-     on later only brings the BGM in. */
-  var playStarted = false;
+  /* Some mobile browsers unlock each media element individually, so
+     the clink/pour/fanfare (which fire later, outside any gesture)
+     are silently played-and-paused inside the first tap. The master
+     voice and BGM unlock by really playing, unless muted, in which
+     case they get the same silent treatment so unmuting can start
+     them. A failed unlock is retried on the next gesture. */
+  function unlockElement(a) {
+    if (a._unlocked || a._unlocking || !a.paused) return;
+    a._unlocking = true;
+    a._playToken = (a._playToken || 0) + 1;
+    var token = a._playToken;
+    a.muted = true;
+    var p = null;
+    try { p = a.play(); } catch (e) { p = null; }
+    function done(ok) {
+      a._unlocking = false;
+      if (a._playToken !== token) return; // real play took over
+      try { a.pause(); a.currentTime = 0; } catch (e) { /* ignore */ }
+      a.muted = false;
+      if (ok) a._unlocked = true;
+    }
+    if (p && p.then) p.then(function () { done(true); }, function () { done(false); });
+    else done(true);
+  }
+  function unlockSuppliedElements() {
+    unlockElement(glassClink);
+    unlockElement(creamPour);
+    unlockElement(fanfare);
+    if (muted) { unlockElement(masterVoice); unlockElement(bgm); }
+  }
+  function tryMaster() {
+    if (muted || masterDone || masterSkipped || masterStarting) return;
+    if (!masterVoice.paused) { masterDone = true; return; }
+    masterStarting = true;
+    playElement(masterVoice, false,
+      function () { masterStarting = false; masterDone = true; },
+      function () { masterStarting = false; /* retry on next gesture */ });
+  }
+  function tryBgm() {
+    if (muted || !bgmWanted || bgmStarting || !bgm.paused) return;
+    bgmStarting = true;
+    // keepPosition: a retry/resume must not restart the song
+    playElement(bgm, true,
+      function () { bgmStarting = false; },
+      function () { bgmStarting = false; /* retry on next gesture */ });
+  }
+  /* Called on every gesture (any tap/click, aim drag start, buttons,
+     throw): unlocks everything, and on the first one starts the
+     master greeting (once per page load) and the looping BGM. If a
+     play() was rejected, later gestures retry until it sounds. If
+     muted at that first moment nothing starts and the greeting is
+     skipped for good; turning sound back on only brings the BGM in. */
   function startPlayAudio() {
-    if (playStarted) return;
-    playStarted = true;
+    ensureAudio();
+    unlockSuppliedElements();
+    if (!playStarted) {
+      playStarted = true;
+      bgmWanted = true;
+      if (muted) { masterSkipped = true; return; }
+    }
     if (muted) return;
-    playSupplied(masterVoice);
-    playSupplied(bgm);
+    bgmWanted = true;
+    tryMaster();
+    tryBgm();
   }
   /* Dip the BGM under the fanfare, then ease it back. A generation
      counter keeps a stale restore from cutting a newer duck short. */
@@ -1799,11 +1924,36 @@
   function applyMute() {
     if (muted) {
       [masterVoice, glassClink, creamPour, fanfare, bgm].forEach(function (a) { a.pause(); });
-    } else if (playStarted) {
-      var p = bgm.play();
-      if (p && p.catch) p.catch(function () { /* stay silent */ });
+    } else {
+      ensureAudio(); // the unmute tap itself is the unlocking gesture
+      unlockSuppliedElements();
+      if (playStarted) { bgmWanted = true; tryMaster(); tryBgm(); }
     }
   }
+  /* Any first tap/click anywhere starts (or retries) the audio from
+     inside that gesture — aim drag, throw button, result buttons,
+     even a tap on the how-to. Capture phase so it runs before the
+     button's own click handler; the mute button is exempt from
+     starting play (it only unlocks silently) so tapping 音 OFF first
+     does not spend the greeting before the toggle lands. */
+  function onAudioGesture(e) {
+    ensureAudio();
+    var t = e && e.target;
+    if (t && t.closest && t.closest('#muteBtn')) { unlockSuppliedElements(); return; }
+    startPlayAudio();
+  }
+  document.addEventListener('pointerdown', onAudioGesture, true);
+  document.addEventListener('touchend', onAudioGesture, true);
+  document.addEventListener('click', onAudioGesture, true);
+  /* Coming back from another app/tab can leave the context suspended
+     and the BGM paused by the OS; revive both if sound is on. */
+  function resumeAfterReturn() {
+    if (document.hidden) return;
+    ensureAudio();
+    if (!muted && playStarted) { bgmWanted = true; tryBgm(); }
+  }
+  document.addEventListener('visibilitychange', resumeAfterReturn);
+  window.addEventListener('pageshow', resumeAfterReturn);
 
   /* ---------- game state ---------- */
   var state = 'ready'; // ready | aiming | flying | settling | result
